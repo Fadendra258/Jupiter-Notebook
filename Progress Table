@@ -1,0 +1,194 @@
+# Import necessary libraries
+# pywikibot: lets your script log in to Wikipedia, read and edit pages.
+# mwparserfromhells phrase wiki markup text thatallows template manipulation.
+# pagegeneratorsss helps iterate through multiple pages this case, category members.
+# datetimess used to handle timestamps  calculating article age.
+                                    
+import pywikibot, mwparserfromhell
+from pywikibot import pagegenerators
+from datetime import datetime, timezone
+
+# Set up Wikipedia site and category
+# Connects to English Wikipedia.
+# Accesses the category (Good article nominees awaiting review), where nominated articles awaiting review are listed.
+
+site = pywikibot.Site("en","wikipedia")
+category_review = pywikibot.Category(site, "Category:Good article nominees awaiting review")
+
+# Generate pages to process
+# CategorizedPageGenerator lists all pages inside the category.
+# PreloadingGenerator loads them in batches (50 at a time) for efficiency.
+
+gen = pagegenerators.CategorizedPageGenerator(category_review, recurse=False)
+gen = pagegenerators.PreloadingGenerator(gen, groupsize=50)
+
+# Prepare counters and current date
+# Gets current UTC date and time.
+# old_count will store how many nominations are 30+ days old.
+
+today = datetime.now(timezone.utc)
+old_count = 0
+
+# Loop through each nominated page
+# Loops through each page in the category.
+# If fetching text fails (e.g., due to deletion or permissions), it skips that page.
+
+for page in gen:
+    try:
+        text = page.get()
+    except Exception:
+        continue
+# Parse templates and extract nomination date
+# Parses the page’s wiki markup.
+# Finds templates named {{GA nominee}}.
+# The first unnamed parameter (1) contains the nomination date.
+
+    wikicode = mwparserfromhell.parse(text)
+    for template in wikicode.filter_templates():
+        if template.name.strip().lower() == "ga nominee" and template.has(1):
+            date_str = template.get(1).value.strip_code().strip()
+
+# Clean up and parse date
+# Removes “(UTC)” from the date string.
+# Converts the date text (like 12:30, 5 September 2025) into a Python datetime.
+# Calculates how many days old the nomination is.
+# If ≥ 30 days, increments old_count.
+
+            if date_str.endswith("(UTC)"):
+                date_str = date_str.replace("(UTC)", "").strip()
+            try:
+                nomination_date = datetime.strptime(date_str, "%H:%M, %d %B %Y")
+                age_days = (today - nomination_date.replace(tzinfo=timezone.utc)).days
+                if age_days >= 30:
+                    old_count += 1
+            except Exception:
+                pass
+
+# Count total nominees and awaiting reviews
+# awaiting_count: number of nominations in awaiting review category.
+# total_count: total number of all GA nominations (from broader category).
+# Restricting to namespace=[1] ensures it only counts “Talk” pages (where GA nominations live).
+
+awaiting_count = sum(1 for _ in category_review.members(namespaces=[1]))
+total_count = sum(1 for _ in pywikibot.Category(site, "Category:Good article nominees").members(namespaces=[1]))
+
+# Print stats to console
+# For debugging — prints summary stats for your check.
+
+print("Old nominations:", old_count)
+print("Awaiting review:", awaiting_count)
+print("Total GA nominees:", total_count)
+
+# Load the progress table page
+# Opens the page that tracks monthly progress for GA drives.
+# Loads and parses its wiki markup.
+
+drive = "Wikipedia:Good articles/GAN Backlog Drives/October 2025"
+page = pywikibot.Page(site, drive)
+text = page.get()
+wikicode = mwparserfromhell.parse(text)
+
+# Find the "Progress" section
+# Finds the section titled “Progress”.
+# If not found, the script exits.
+# Uses only the first matching section.
+
+sections = wikicode.get_sections(matches="Progress", include_lead=False, include_headings=True)
+if not sections:
+    exit()
+progress_section = sections[0]
+
+# Extract tables within that section
+# Prepares to find and isolate each wiki table.
+# Wiki tables start with {| and end with |}.
+
+today_day = today.day
+progress_text = str(progress_section)
+tables = []
+current_table = []
+inside_table = False
+
+# Identify all tables in the section
+# Reads the section line-by-line.
+# Collects each table’s text (between {| and |}) and stores it in tables.
+
+for line in progress_text.splitlines():
+    if line.strip().startswith("{|"):
+        inside_table = True
+        current_table = [line]
+    elif line.strip().startswith("|}"):
+        current_table.append(line)
+        tables.append("\n".join(current_table))
+        inside_table = False
+        current_table = []
+    elif inside_table:
+        current_table.append(line)
+
+# Process each table separately        
+# Iterates over each table, parsing it again.
+# Each table likely represents a different type of count (total vs awaiting review).
+
+table_data = []
+for idx, table_text in enumerate(tables):
+    table_wikicode = mwparserfromhell.parse(table_text)
+
+# Identify templates with {{GAN changes}}
+# Each row in the table is a {{GAN changes}} template (tracks daily counts).
+# Filters templates for October (month 10).
+
+    templates = [t for t in table_wikicode.filter_templates() if t.name.matches("GAN changes") and t.get(2).value.strip() == "10"]
+
+# Find previous and first day data
+# The previous day’s stats (for comparison).
+# The first day’s stats (for calculating progress percentage).
+
+    prev_out, prev_unrev = 0, 0
+    first_out, first_unrev = 0, 0
+    for t in templates:
+        day = int(t.get(3).value.strip())
+        if day == today_day - 1:
+            prev_out = int(t.get(4).value.strip() or 0)
+            prev_unrev = int(t.get(5).value.strip() or 0)
+        if day == 1:
+            first_out = int(t.get(4).value.strip() or 0)
+            first_unrev = int(t.get(5).value.strip() or 0)
+
+# Update today’s data in template
+# When it finds today’s date row, it replaces it with new data.
+
+    for t in templates:
+        day = int(t.get(3).value.strip())
+        if day == today_day:
+            if idx == 0:
+                new_template = f"{{{{GAN changes|2025|10|{day}|{total_count}|{awaiting_count}|{prev_unrev}|{first_unrev}|percent=1}}}}"
+            elif idx == 1:
+                new_template = f"{{{{GAN changes|2025|10|{day}|{awaiting_count}|{old_count}|{prev_unrev}|{first_unrev}|percent=1}}}}"
+            
+            table_wikicode.replace(t, new_template)
+
+# Combine updated tables
+# Replaces each old table’s text with its updated version.
+# Builds a new “Progress” section.
+
+table_data.append(table_wikicode)
+new_progress_text = progress_text
+for old_table, new_table in zip(tables, table_data):
+    new_progress_text = new_progress_text.replace(old_table, str(new_table))
+
+# Replace old Progress section in page
+# Replaces the full “Progress” section with the updated content.
+
+full_wikicode = mwparserfromhell.parse(str(wikicode))
+sections_full = full_wikicode.get_sections(matches="Progress", include_lead=False, include_headings=True)
+if sections_full:
+    full_wikicode.replace(sections_full[0], mwparserfromhell.parse(new_progress_text))
+
+# Save changes to Wikipedia
+# Displays a side-by-side diff of old vs new content in the terminal.
+# Updates the page text.
+# Saves the edit with a summary crediting your username (Fade258).
+
+new_text = str(full_wikicode)
+pywikibot.showDiff(text, new_text)
+page.text = new_text
+page.save(summary="update progress table by [[User:Fade258|Fade258]]")
